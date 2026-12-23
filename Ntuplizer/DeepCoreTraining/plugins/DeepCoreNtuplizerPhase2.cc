@@ -64,6 +64,8 @@
 #include "DataFormats/SiPixelDetId/interface/PXBDetId.h"
 #include "DataFormats/Math/interface/Point3D.h"
 #include "DataFormats/Math/interface/Vector3D.h"
+#include "DataFormats/Math/interface/deltaPhi.h"
+#include "FWCore/Utilities/interface/Exception.h"
 #include "DataFormats/Candidate/interface/Candidate.h"
 #include "SimDataFormats/TrackingHit/interface/PSimHit.h"
 
@@ -142,6 +144,10 @@ public:
   double clusterMeas[jetDimX][jetDimY][Nlayer];
   double trackPar[jetDimX][jetDimY][Nover][Npar+1]; //NOFLAG
   double trackProb[jetDimX][jetDimY][Nover];
+  // two-layer DeepCore (layer3Targets = True): the same targets on the most centrally crossed layer-3 module, in the
+  // pixel frame of that module centred on the crossing of the window direction (the frame of image layer 3)
+  double trackParL3[jetDimX][jetDimY][Nover][Npar+1];
+  double trackProbL3[jetDimX][jetDimY][Nover];
   // (Phase-1 member clusterSplit[Ntrack][Nlayer][jetDimX][jetDimY] removed: it was never used and would be
   //  100*4*120*45 doubles = 17 MB with the Phase-2 window)
   double track_pt[Ntrack] = {0.0};
@@ -154,6 +160,9 @@ public:
   double jet_phi;
   double jet_Ntrack = 0;
   int NPixLay[Nlayer] = {0};
+  // old (nearest centre, modules with SimHits) versus new module: 0 same; 1 different, the new one has SimHits;
+  // 2 different, the new one has no SimHits; 3 no module with clusters found
+  int modChanged[Nlayer] = {0};
   double absEtaMin = 0.;
   double absEtaMax= 1000.;
 
@@ -217,6 +226,12 @@ private:
   
   bool barrelTrain_;
   bool endcapTrain_;
+  bool layer3Targets_;
+  // window directions, as in DeepCoreSeedGeneratorPhase2: merged clusters + jet (default) or greedy (also any other
+  // cluster within deltaR whose layer-2 crossing is not yet covered, highest charge first)
+  bool greedyWindows_ = false;
+  double greedyCoverX_, greedyCoverY_, greedyRadius_;
+  unsigned int greedyMaxWindows_;
 
 
 
@@ -234,11 +249,19 @@ private:
   
   int pixelFlipper(const GeomDet*);
 
-  void fillTrackInfo(const reco::Candidate&, const auto &, auto, auto, auto, const GeomDet*, const PixelClusterParameterEstimator*, std::vector<PSimHit>, const TrackerTopology* const);
+  // targets of one module into tPar/tProb; fillTrackList: also the per-window track list (track_pt, ..., jet_Ntrack)
+  void fillTrackInfo(const reco::Candidate&, const auto &, auto, auto, auto, const GeomDet*, const PixelClusterParameterEstimator*, std::vector<PSimHit>, const TrackerTopology* const,
+		     double (*tPar)[jetDimY][Nover][Npar+1], double (*tProb)[jetDimY][Nover], bool fillTrackList);
 
   const GeomDet* DetectorSelector(int ,const reco::Candidate& jet, GlobalVector,  const reco::Vertex& jetVertex, const TrackerTopology* const, const PixelClusterParameterEstimator*, const auto &);
 
-  std::vector<GlobalVector> splittedClusterDirections(const reco::Candidate&, const TrackerTopology* const, auto pp, const reco::Vertex& jetVertex, int );
+  // module of a barrel layer that is crossed most centrally, and all modules that the window overlaps:
+  // same choice as in DeepCoreSeedGeneratorPhase2, made among the modules with clusters
+  std::pair<const GeomDet*, std::vector<const GeomDet*>> windowModules(int, const GlobalVector&, const reco::Vertex&, const TrackerTopology* const);
+
+  // others != nullptr: also collect (charge, direction) of the clusters within deltaR that fail the merged test
+  std::vector<GlobalVector> splittedClusterDirections(const reco::Candidate&, const TrackerTopology* const, auto pp, const reco::Vertex& jetVertex, int,
+						      std::vector<std::pair<float, GlobalVector>>* others = nullptr);
 
 
 };
@@ -267,8 +290,17 @@ DeepCoreNtuplizerPhase2::DeepCoreNtuplizerPhase2(const edm::ParameterSet& iConfi
       tanLorentzAngleBarrelLayer1_(iConfig.getParameter<double>("tanLorentzAngleBarrelLayer1")),
       chargeNorm_(iConfig.getParameter<double>("chargeNorm")),
       barrelTrain_(iConfig.getParameter<bool>("barrelTrain")),
-      endcapTrain_(iConfig.getParameter<bool>("endcapTrain"))
+      endcapTrain_(iConfig.getParameter<bool>("endcapTrain")),
+      layer3Targets_(iConfig.getParameter<bool>("layer3Targets")),
+      greedyCoverX_(iConfig.getParameter<double>("greedyCoverX")),
+      greedyCoverY_(iConfig.getParameter<double>("greedyCoverY")),
+      greedyRadius_(iConfig.getParameter<double>("greedyRadius")),
+      greedyMaxWindows_(iConfig.getParameter<unsigned int>("greedyMaxWindows"))
 {
+  const std::string ws = iConfig.getParameter<std::string>("windowSelection");
+  if (ws != "merged" && ws != "greedy")
+    throw cms::Exception("Configuration") << "windowSelection must be 'merged' or 'greedy', not '" << ws << "'";
+  greedyWindows_ = (ws == "greedy");
 
   // Lock TFileService for thread safety
   usesResource("TFileService");
@@ -278,6 +310,10 @@ DeepCoreNtuplizerPhase2::DeepCoreNtuplizerPhase2(const edm::ParameterSet& iConfi
   DeepCoreNtuplizerPhase2Tree->Branch("cluster_measured",clusterMeas,Form("cluster_measured[%d][%d][%d]/D",jetDimX,jetDimY,Nlayer));
   DeepCoreNtuplizerPhase2Tree->Branch("trackPar", trackPar, Form("trackPar[%d][%d][%d][%d]/D",jetDimX,jetDimY,Nover,Npar+1)); //NOFLAG
   DeepCoreNtuplizerPhase2Tree->Branch("trackProb", trackProb, Form("trackProb[%d][%d][%d]/D",jetDimX,jetDimY,Nover));
+  if (layer3Targets_) {
+    DeepCoreNtuplizerPhase2Tree->Branch("trackPar_L3", trackParL3, Form("trackPar_L3[%d][%d][%d][%d]/D",jetDimX,jetDimY,Nover,Npar+1));
+    DeepCoreNtuplizerPhase2Tree->Branch("trackProb_L3", trackProbL3, Form("trackProb_L3[%d][%d][%d]/D",jetDimX,jetDimY,Nover));
+  }
   DeepCoreNtuplizerPhase2Tree->Branch("jet_eta",&jet_eta);
   DeepCoreNtuplizerPhase2Tree->Branch("jet_pt",&jet_pt);
   DeepCoreNtuplizerPhase2Tree->Branch("jet_p",&jet_p);
@@ -291,6 +327,7 @@ DeepCoreNtuplizerPhase2::DeepCoreNtuplizerPhase2(const edm::ParameterSet& iConfi
 
   //debug branches
   DeepCoreNtuplizerPhase2Tree->Branch("NPixLay",NPixLay, Form("NPixLay[%d]/I",Nlayer));
+  DeepCoreNtuplizerPhase2Tree->Branch("modChanged",modChanged, Form("modChanged[%d]/I",Nlayer));
 
 
 
@@ -304,8 +341,11 @@ DeepCoreNtuplizerPhase2::DeepCoreNtuplizerPhase2(const edm::ParameterSet& iConfi
 	clusterMeas[ix][iy][ilay] = 0.0;
       for(unsigned int iOver=0; iOver < Nover; iOver++){
 	trackProb[ix][iy][iOver] =0.0;
-	for(unsigned int ipar=0; ipar<Npar+1; ipar++)
+	trackProbL3[ix][iy][iOver] =0.0;
+	for(unsigned int ipar=0; ipar<Npar+1; ipar++) {
 	  trackPar[ix][iy][iOver][ipar] =0.0;	 
+	  trackParL3[ix][iy][iOver][ipar] =0.0;
+	}
       }
     }
   }
@@ -397,13 +437,29 @@ void DeepCoreNtuplizerPhase2::produce(edm::Event& iEvent, const edm::EventSetup&
     GlobalVector jetDirection(jet.px(), jet.py(), jet.pz());
 
 
-    std::vector<GlobalVector> splitClustDirSet = splittedClusterDirections(jet, tTopo, parEst, jetVertex, 1);
+    std::vector<std::pair<float, GlobalVector>> otherClusters;  // greedy windows only
+    auto* oth = greedyWindows_ ? &otherClusters : nullptr;
+    std::vector<GlobalVector> splitClustDirSet = splittedClusterDirections(jet, tTopo, parEst, jetVertex, 1, oth);
     edm::LogInfo("DeepCoreNtuplizerPhase2") << "number of merged clusters on lay1="<<splitClustDirSet.size() << "+jetDir" ;
     if(splitClustDirSet.size()==0) {
-      splitClustDirSet = splittedClusterDirections(jet, tTopo, parEst, jetVertex, 2);
+      otherClusters.clear();
+      splitClustDirSet = splittedClusterDirections(jet, tTopo, parEst, jetVertex, 2, oth);
       edm::LogInfo("DeepCoreNtuplizerPhase2") << "missing clusters on lay1, used lay2 to find directions, number of cluster=" << splitClustDirSet.size() << "+jetDir" << std::endl;
     }
     splitClustDirSet.push_back(jetDirection);
+    if (greedyWindows_) {  // same rule as DeepCoreSeedGeneratorPhase2::windowDirections
+      std::stable_sort(otherClusters.begin(), otherClusters.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+      auto cotTheta = [](const GlobalVector& d) { return d.z() / d.perp(); };
+      for (const auto& [charge, d] : otherClusters) {
+	if (splitClustDirSet.size() >= greedyMaxWindows_) break;
+	bool covered = false;
+	for (const auto& w : splitClustDirSet)
+	  if (std::abs(greedyRadius_ * reco::deltaPhi(d.phi(), w.phi())) < greedyCoverX_ &&
+	      std::abs(greedyRadius_ * (cotTheta(d) - cotTheta(w))) < greedyCoverY_) { covered = true; break; }
+	if (!covered) splitClustDirSet.push_back(d);
+      }
+      edm::LogInfo("DeepCoreNtuplizerPhase2") << "greedy windows: " << splitClustDirSet.size() << " directions";
+    }
 
     for(int cc=0; cc<(int)splitClustDirSet.size(); cc++){
       for(uint lp=0; lp<Nlayer; lp++) NPixLay[lp] = 0;
@@ -427,13 +483,26 @@ void DeepCoreNtuplizerPhase2::produce(edm::Event& iEvent, const edm::EventSetup&
       edmNew::DetSetVector<SiPixelCluster>::const_iterator detIt = inputPixelClusters->begin();
 
       // what to do if layer 1 is bad?
-      const GeomDet* globDet = DetectorSelector(2, jet, bigClustDir, jetVertex, tTopo,parEst, simtracksVector); //select detector mostly hitten by the jet
+      const GeomDet* globDet = windowModules(2, bigClustDir, jetVertex, tTopo).first; //select detector mostly hitten by the jet
+      if(globDet==nullptr) continue; // no layer-2 module in this direction: no image and no targets (as in the seed generator)
 
       //fill the good det vector
       std::vector<const GeomDet*> goodDets;
       for(uint l=1; l<Nlayer+1; l++){
-	const GeomDet* goodDet = DetectorSelector(l, jet, bigClustDir, jetVertex, tTopo,parEst, simtracksVector);
-	goodDets.push_back(goodDet);	  
+	const auto mods = windowModules(l, bigClustDir, jetVertex, tTopo);
+	// layer 2: one module, where the targets are defined; other layers: every module in the window
+	if(l==2) goodDets.push_back(globDet);
+	else goodDets.insert(goodDets.end(), mods.second.begin(), mods.second.end());
+
+	// bookkeeping only: how often did the old choice differ?
+	const GeomDet* oldDet = DetectorSelector(l, jet, bigClustDir, jetVertex, tTopo,parEst, simtracksVector);
+	if(mods.first==nullptr) modChanged[l-1]=3;
+	else if(mods.first==oldDet) modChanged[l-1]=0;
+	else {
+	  const auto newId = mods.first->geographicalId().rawId();
+	  const bool hasSim = std::any_of(simhits->begin(), simhits->end(), [&](const PSimHit& h){ return h.detUnitId()==newId; });
+	  modChanged[l-1] = hasSim ? 1 : 2;
+	}
       }
 
       for (; detIt != inputPixelClusters->end(); detIt++) { //loop deset
@@ -509,7 +578,25 @@ void DeepCoreNtuplizerPhase2::produce(edm::Event& iEvent, const edm::EventSetup&
       
       } // end of loop over simHits
 
-      fillTrackInfo(jet, simtracksVector, jetInter, bigClustDir, jetVert, globDet, parEst, goodSimHit,tTopo);
+      fillTrackInfo(jet, simtracksVector, jetInter, bigClustDir, jetVert, globDet, parEst, goodSimHit,tTopo, trackPar, trackProb, true);
+
+      // ----- two-layer DeepCore: the same targets on the most centrally crossed layer-3 module -----
+      // (the module DeepCoreSeedGeneratorPhase2 seeds on; image layer 3 of that module is centred on the same crossing)
+      if (layer3Targets_) {
+	const GeomDet* det3 = windowModules(3, bigClustDir, jetVertex, tTopo).first;
+	const auto inter3 = findIntersection(bigClustDir, (reco::Candidate::Point)jetVertex.position(), det3);
+	if (det3 != nullptr && inter3.first && pitchOK(det3)) {
+	  const LocalPoint jetInter3 = det3->specificSurface().toLocal((GlobalPoint)inter3.second);
+	  std::vector<PSimHit> goodSimHit3;
+	  for (const auto& sh : *simhits) {
+	    if (sh.detUnitId() != det3->geographicalId().rawId()) continue;
+	    if (std::abs(sh.localPosition().x() - jetInter3.x()) / pitchX > jetDimX / 2) continue;
+	    if (std::abs(sh.localPosition().y() - jetInter3.y()) / pitchY > jetDimY / 2) continue;
+	    goodSimHit3.push_back(sh);
+	  }
+	  fillTrackInfo(jet, simtracksVector, jetInter3, bigClustDir, jetVert, det3, parEst, goodSimHit3, tTopo, trackParL3, trackProbL3, false);
+	}
+      }
 
       edm::LogInfo("DeepCoreNtuplizerPhase2") << "Number of good simHits on Layer 2 = " << goodSimHit.size();
 
@@ -529,8 +616,11 @@ void DeepCoreNtuplizerPhase2::produce(edm::Event& iEvent, const edm::EventSetup&
 	    clusterMeas[ix][iy][ilay] = 0.0;	
 	  for(unsigned int iOver=0; iOver<Nover; iOver++){
 	    trackProb[ix][iy][iOver] =0.0;
-	    for(unsigned int ipar=0; ipar < Npar+1; ipar++)
+	    trackProbL3[ix][iy][iOver] =0.0;
+	    for(unsigned int ipar=0; ipar < Npar+1; ipar++) {
 	      trackPar[ix][iy][iOver][ipar] =0.0; //NOFLAG
+	      trackParL3[ix][iy][iOver][ipar] =0.0;
+	    }
 	  } 
 	}
       }
@@ -633,7 +723,8 @@ void DeepCoreNtuplizerPhase2::fillPixelMatrix(const SiPixelCluster & cluster, ui
 
 }
 
-void DeepCoreNtuplizerPhase2::fillTrackInfo(const reco::Candidate& jet, const auto & stVector, auto jti, auto jetDir, auto jVert, const GeomDet* det, const PixelClusterParameterEstimator* cpe,  std::vector<PSimHit> goodSimHit, const TrackerTopology* const tTopo){
+void DeepCoreNtuplizerPhase2::fillTrackInfo(const reco::Candidate& jet, const auto & stVector, auto jti, auto jetDir, auto jVert, const GeomDet* det, const PixelClusterParameterEstimator* cpe,  std::vector<PSimHit> goodSimHit, const TrackerTopology* const tTopo,
+				    double (*tPar)[jetDimY][Nover][Npar+1], double (*tProb)[jetDimY][Nover], bool fillTrackList){
 
   bool oneHitInfo = false; //track par given only where prob=1
 
@@ -683,8 +774,8 @@ void DeepCoreNtuplizerPhase2::fillTrackInfo(const reco::Candidate& jet, const au
   }  
 
   
-  jet_Ntrack=goodSimTrk.size();
-  for(uint j=0; j<goodSimTrk.size() && j<Ntrack; j++){
+  if (fillTrackList) jet_Ntrack=goodSimTrk.size();
+  for(uint j=0; fillTrackList && j<goodSimTrk.size() && j<Ntrack; j++){
     SimTrack st = goodSimTrk.at(j);
     track_pt[j] = st.momentum().Pt();
     track_pz[j] = st.momentum().Pz();
@@ -786,23 +877,23 @@ void DeepCoreNtuplizerPhase2::fillTrackInfo(const reco::Candidate& jet, const au
       for(uint trk=0; trk< Nover && trk<tracksInfo.size(); trk++){
 
 	if(tracksInfo.at(trk).xpos!=99999999)
-	  trackPar[x][y][trk][0]=100*tracksInfo.at(trk).xpos;
-	else trackPar[x][y][trk][0]=0.0;
+	  tPar[x][y][trk][0]=100*tracksInfo.at(trk).xpos;
+	else tPar[x][y][trk][0]=0.0;
 	
 	if(tracksInfo.at(trk).ypos!=99999999)
-	  trackPar[x][y][trk][1]=100*tracksInfo.at(trk).ypos;
-	else trackPar[x][y][trk][1]=0.0;
+	  tPar[x][y][trk][1]=100*tracksInfo.at(trk).ypos;
+	else tPar[x][y][trk][1]=0.0;
 
-	trackPar[x][y][trk][2]=100*tracksInfo.at(trk).xangle;
-	trackPar[x][y][trk][3]=100*tracksInfo.at(trk).yangle;
-	trackPar[x][y][trk][4]=tracksInfo.at(trk).one_over_pt;
-	trackPar[x][y][trk][5]=tracksInfo.at(trk).zero_flag; //NOFLAG
-	trackProb[x][y][trk]=tracksInfo.at(trk).prob;
+	tPar[x][y][trk][2]=100*tracksInfo.at(trk).xangle;
+	tPar[x][y][trk][3]=100*tracksInfo.at(trk).yangle;
+	tPar[x][y][trk][4]=tracksInfo.at(trk).one_over_pt;
+	tPar[x][y][trk][5]=tracksInfo.at(trk).zero_flag; //NOFLAG
+	tProb[x][y][trk]=tracksInfo.at(trk).prob;
 
 	if(oneHitInfo){
-	  if(trackProb[x][y][trk]==0) {
+	  if(tProb[x][y][trk]==0) {
 	    for(uint pp=0; pp<Npar+1; pp++)
-	      trackPar[x][y][trk][pp] = 0.0;
+	      tPar[x][y][trk][pp] = 0.0;
 	  }
 	}
 
@@ -869,7 +960,34 @@ const GeomDet* DeepCoreNtuplizerPhase2::DetectorSelector(int llay, const reco::C
     
 }
 
-std::vector<GlobalVector> DeepCoreNtuplizerPhase2::splittedClusterDirections(const reco::Candidate& jet, const TrackerTopology* const tTopo, auto parEst, const reco::Vertex& jetVertex , int layer){
+std::pair<const GeomDet*, std::vector<const GeomDet*>> DeepCoreNtuplizerPhase2::windowModules(int llay, const GlobalVector& dir, const reco::Vertex& jetVertex, const TrackerTopology* const tTopo){
+  // The distances to the module centre are divided by the half width and half length: below 1 = inside the module.
+  // The plain distance is wrong for these long, narrow modules: near the end of a module the neighbouring ladder can
+  // have the nearer centre although the direction passes beside it.
+  const GeomDet* best = nullptr;
+  double bestDist = 0.;
+  std::vector<const GeomDet*> all;
+  for (const auto& detset : *inputPixelClusters) {
+    const DetId id(detset.id());
+    if (id.subdetId() != PixelSubdetector::PixelBarrel || (int)tTopo->layer(id) != llay) continue;
+    const GeomDet* det = geometry_->idToDet(id);
+    const auto inter = findIntersection(dir, (reco::Candidate::Point)jetVertex.position(), det);
+    if (!inter.first) continue;
+    const LocalPoint li = det->specificSurface().toLocal((GlobalPoint)inter.second);
+    const double halfW = 0.5 * det->surface().bounds().width(), halfL = 0.5 * det->surface().bounds().length();
+    const double dist = std::max(std::abs(li.x()) / halfW, std::abs(li.y()) / halfL);
+    if (best == nullptr || dist < bestDist) {
+      best = det;
+      bestDist = dist;
+    }
+    if (std::abs(li.x()) < halfW + 0.5 * jetDimX * pitchX && std::abs(li.y()) < halfL + 0.5 * jetDimY * pitchY)
+      all.push_back(det);
+  }
+  return {best, all};
+}
+
+std::vector<GlobalVector> DeepCoreNtuplizerPhase2::splittedClusterDirections(const reco::Candidate& jet, const TrackerTopology* const tTopo, auto parEst, const reco::Vertex& jetVertex , int layer,
+									    std::vector<std::pair<float, GlobalVector>>* others){
   std::vector<GlobalVector> clustDirs;
   edmNew::DetSetVector<SiPixelCluster>::const_iterator detIt_int = inputPixelClusters->begin();
 
@@ -915,6 +1033,8 @@ std::vector<GlobalVector> DeepCoreNtuplizerPhase2::splittedClusterDirections(con
 	edm::LogInfo("DeepCoreNtuplizerPhase2") << "found mergedcluster with deltaR" << Geom::deltaR(jetDir, clusterDir)<< ", on layer=" <<lay << std::endl;
 	clustDirs.push_back(clusterDir);
       }
+      else if (others != nullptr)
+	others->emplace_back(aCluster.charge(), clusterDir);
     } // end of loop over clusters
   } // end of loop over detId
   return clustDirs;
@@ -951,6 +1071,14 @@ void DeepCoreNtuplizerPhase2::fillDescriptions(edm::ConfigurationDescriptions& d
   desc.add<std::string>("pixelCPE", "PixelCPEGeneric");
   desc.add<bool>("barrelTrain", true);
   desc.add<bool>("endcapTrain", false);
+  desc.add<std::string>("windowSelection", "merged")
+    ->setComment("'merged' (default) or 'greedy': as DeepCoreSeedGeneratorPhase2 windowSelection");
+  desc.add<double>("greedyCoverX", 0.09);
+  desc.add<double>("greedyCoverY", 0.135);
+  desc.add<double>("greedyRadius", 6.1);
+  desc.add<unsigned int>("greedyMaxWindows", 30);
+  desc.add<bool>("layer3Targets", false)
+    ->setComment("two-layer DeepCore: also write the targets on the layer-3 module (trackPar_L3, trackProb_L3)");
   desc.setUnknown();
   descriptions.addDefault(desc);
 }

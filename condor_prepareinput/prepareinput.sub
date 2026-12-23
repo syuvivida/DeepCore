@@ -1,0 +1,22 @@
+# Submit with ./submit.sh, which fills in CMSSWBASE, SCRAMARCH, OUTDIR and MAXEV
+THREADS = 2
+
+executable            = run_job.sh
+arguments             = $(JOB) $(OUTNAME) $(CMSSWBASE) $(SCRAMARCH) $(OUTDIR) $(THREADS) $(MAXEV)
+transfer_input_files  = phase2_DeepCorePrepareInput_condor.py, jobs.json
+should_transfer_files = YES
+when_to_transfer_output = ON_EXIT
+transfer_output_files = ""
+
+output = logs/job_$(JOB).out
+error  = logs/job_$(JOB).err
+log    = logs/condor_$(ClusterId).log
+
+request_cpus      = $(THREADS)
+MY.WantOS         = "el9"
+MY.SendCredential = True
+# espresso 20 min, microcentury 1 h, longlunch 2 h, workday 8 h, tomorrow 1 day, testmatch 3 days
+MY.JobFlavour     = "workday"
+max_retries       = 2
+
+queue JOB, OUTNAME from jobs_submit.txt
