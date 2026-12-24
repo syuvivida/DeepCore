@@ -64,7 +64,6 @@
 #include "DataFormats/SiPixelDetId/interface/PXBDetId.h"
 #include "DataFormats/Math/interface/Point3D.h"
 #include "DataFormats/Math/interface/Vector3D.h"
-#include "DataFormats/Math/interface/deltaPhi.h"
 #include "FWCore/Utilities/interface/Exception.h"
 #include "DataFormats/Candidate/interface/Candidate.h"
 #include "SimDataFormats/TrackingHit/interface/PSimHit.h"
@@ -454,7 +453,7 @@ void DeepCoreNtuplizerPhase2::produce(edm::Event& iEvent, const edm::EventSetup&
 	if (splitClustDirSet.size() >= greedyMaxWindows_) break;
 	bool covered = false;
 	for (const auto& w : splitClustDirSet)
-	  if (std::abs(greedyRadius_ * reco::deltaPhi(d.phi(), w.phi())) < greedyCoverX_ &&
+	  if (std::abs(greedyRadius_ * deltaPhi(d.barePhi(), w.barePhi())) < greedyCoverX_ &&
 	      std::abs(greedyRadius_ * (cotTheta(d) - cotTheta(w))) < greedyCoverY_) { covered = true; break; }
 	if (!covered) splitClustDirSet.push_back(d);
       }
