@@ -17,6 +17,17 @@
 ##   continue a training:
 ##     python DeepCore_training_pytorch.py ... --continueTraining --weights DeepCore_ckpt_ep010.pt \
 ##                                         --csv loss_plots_0_10.csv --lr 1e-4 --loss ROIsoft
+##   other network (Phase-2: the v22 net sees only 0.7 mm in x; dilated ~1.8 mm, unet ~2.5 mm):
+##     python DeepCore_training_pytorch.py --trainPath ... --arch dilated            # --dilation 4 (default)
+##     python DeepCore_training_pytorch.py --trainPath ... --arch unet               # --unetWidth 32 (default)
+##     python DeepCore_training_pytorch.py --trainPath ... --arch dilated --dilation 8 --dilationY 2
+##     python DeepCore_training_pytorch.py --trainPath ... --arch hybrid             # dilated (8) + unet trunks
+##   jet eta / pT enter the network multiplied by --jetEtaScale (1) / --jetPtScale (1e-3) inside the model,
+##   so the exported ONNX graph still takes the raw jet eta and pT [GeV] (old checkpoints keep scale 1).
+##   two-layer DeepCore (ntuples with layer3Targets = True): targets on layers 2 and 3, 2 x 3 output slots
+##     python DeepCore_training_pytorch.py --trainPath ... --targetLayers 2 --arch hybrid
+##     start from a trained one-layer network (the layer-3 outputs start as copies of the layer-2 ones):
+##     python DeepCore_training_pytorch.py --trainPath ... --targetLayers 2 --initWeights DeepCore_ckpt_ep050.pt
 ##   export for CMSSW (ONNX, same input/output layout as the TF graph):
 ##     python DeepCore_training_pytorch.py --weights DeepCore_ckpt_ep020.pt --exportONNX DeepCore_phase2.onnx
 ##
@@ -55,6 +66,25 @@ parser.add_argument("--cycles", dest="Cycles", default="latest", choices=["all",
 parser.add_argument("--valSplit", type=float, default=0.2, help="validation fraction for --input")
 parser.add_argument("--geometry", default="phase2", choices=["phase2", "phase1"], help="pixel geometry (plots only)")
 parser.add_argument("--layNum", type=int, default=4, help="number of layers used from cluster_measured")
+parser.add_argument("--arch", default=None, choices=list(dc.ARCHS),
+                    help="network: v22 (DeepCore 2.2, default), dilated (dilation in x, same size), unet "
+                         "(encoder-decoder), hybrid (dilated + unet trunks side by side); taken from the "
+                         "checkpoint when continuing/exporting")
+parser.add_argument("--dilation", type=int, default=None, help="x dilation of --arch dilated (default 4) or hybrid (default 8)")
+parser.add_argument("--unetWidth", type=int, default=None, help="base number of channels of --arch unet/hybrid (default 32)")
+parser.add_argument("--dilationY", type=int, default=None,
+                    help="y dilation of --arch dilated/hybrid (default 1 = no dilation in y; 2 sees ~43 of 45 pixels)")
+parser.add_argument("--jetPtScale", type=float, default=None,
+                    help="jet pT [GeV] is multiplied by this inside the network (default %g for new trainings, "
+                         "1 for old checkpoints)" % dc.DEFAULT_JET_PT_SCALE)
+parser.add_argument("--jetEtaScale", type=float, default=None,
+                    help="jet eta is multiplied by this inside the network (default %g)" % dc.DEFAULT_JET_ETA_SCALE)
+parser.add_argument("--targetLayers", type=int, default=None, choices=[1, 2],
+                    help="1: targets on layer 2 (default); 2: layers 2 and 3 (two-layer DeepCore, needs trackPar_L3 "
+                         "in the ntuples); taken from the checkpoint when continuing/exporting")
+parser.add_argument("--initWeights", default="",
+                    help="start a new training from this checkpoint (architecture and normalization taken from it); "
+                         "with --targetLayers 2 a one-layer checkpoint is allowed: its output layers are tiled")
 parser.add_argument("--epochs", dest="Epochs", type=int, default=2, help="number of epochs to train")
 parser.add_argument("--continueTraining", dest="continueTraining", action="store_true", help="continue from --weights")
 parser.add_argument("--weights", dest="Weights", default="", help="checkpoint (.pt) to continue from / to export")
@@ -82,8 +112,14 @@ parser.add_argument("--deb1ev", dest="deb1ev", action="store_true", help="debug:
 parser.add_argument("--checkSample", dest="checkSample", action="store_true", help="check for NaN/inf in the inputs before training")
 parser.add_argument("--extraValidation", dest="extraValidation", action="store_true",
                     help="chi2-based efficiency / fake rate on validation events after each epoch")
-parser.add_argument("--extraValEvents", type=int, default=200, help="events used by --extraValidation")
-parser.add_argument("--probThr", type=float, default=0.85, help="probability threshold for --extraValidation")
+parser.add_argument("--extraValEvents", type=int, default=2000, help="events used by --extraValidation")
+parser.add_argument("--probThr", type=float, default=0.85,
+                    help="probability threshold for the --extraValidation plots (0.5, 0.7 and 0.95 are also printed)")
+parser.add_argument("--printEvery", type=int, default=200,
+                    help="print the running loss, speed and memory every N batches (0 = only at the end of the epoch)")
+parser.add_argument("--loaderTimeout", type=int, default=900,
+                    help="seconds a DataLoader worker may take to deliver one batch before the job stops with an "
+                         "error (a hung read from EOS); 0 = wait forever")
 parser.add_argument("--exportONNX", default="", help="write the model in --weights (or the trained one) to ONNX")
 args = parser.parse_args()
 
@@ -135,14 +171,51 @@ print("training events =", n_train, ", validation events =", n_val)
 # ------------------------------------------------------------------------------------------------
 # model, normalization, optimizer
 # ------------------------------------------------------------------------------------------------
-model = dc.DeepCoreNet(lay_num=layNum).to(device)
-if ckpt is not None:
-    model.load_state_dict(ckpt["model"])
-print(model)
-print("trainable parameters:", sum(p.numel() for p in model.parameters() if p.requires_grad))
+init = None
+if args.initWeights:
+    if ckpt is not None:
+        sys.exit("ERROR: give either --weights (continue/export) or --initWeights (new training), not both")
+    init = torch.load(args.initWeights, map_location="cpu", weights_only=False)
+    print("initial weights from", args.initWeights, "(epoch {})".format(init.get("epoch", "?")))
 
+if ckpt is not None:   # the architecture and the jet scaling belong to the checkpoint
+    ccfg = dict(ckpt.get("config", {}), layNum=layNum)
+    model = dc.model_from_config(ccfg).to(device)
+    for opt, key, val in [("--arch", "arch", args.arch), ("--dilation", "dilation", args.dilation),
+                          ("--unetWidth", "width", args.unetWidth), ("--dilationY", "dilationY", args.dilationY),
+                          ("--jetPtScale", "jetPtScale", args.jetPtScale),
+                          ("--jetEtaScale", "jetEtaScale", args.jetEtaScale)]:
+        if val is not None and val != model.config().get(key, val):
+            print("WARNING: %s %s ignored, the checkpoint has %s = %s" % (opt, val, key, model.config().get(key)))
+    if args.targetLayers is not None and args.targetLayers != model.target_layers:
+        print("WARNING: --targetLayers %d ignored, the checkpoint has %d" % (args.targetLayers, model.target_layers))
+    model.load_state_dict(ckpt["model"])
+elif init is not None:   # new training from another checkpoint: its architecture, possibly more target layers
+    model = dc.model_from_config(dict(init.get("config", {}), layNum=layNum,
+                                      targetLayers=args.targetLayers or init.get("config", {}).get("targetLayers", 1))).to(device)
+    tiled = dc.load_state_tiled(model, init["model"])
+    if tiled:
+        print("output layers tiled for the extra target layer:", ", ".join(tiled))
+else:
+    model = dc.build_model(arch=args.arch or "v22", lay_num=layNum,
+                           jet_eta_scale=dc.DEFAULT_JET_ETA_SCALE if args.jetEtaScale is None else args.jetEtaScale,
+                           jet_pt_scale=dc.DEFAULT_JET_PT_SCALE if args.jetPtScale is None else args.jetPtScale,
+                           dilation=args.dilation, width=args.unetWidth or 32,
+                           dilation_y=args.dilationY or 1, target_layers=args.targetLayers or 1).to(device)
+print(model)
+print("architecture:", model.config())
+print("trainable parameters:", sum(p.numel() for p in model.parameters() if p.requires_grad))
+rfx, rfy = dc.receptive_field(model, jetDimX, jetDimY)
+print("receptive field of a central output pixel: {} x {} pixels (window {} x {})".format(rfx, rfy, jetDimX, jetDimY))
+
+targetLayers = model.target_layers
+print("target layers:", "2 and 3" if targetLayers == 2 else "2")
+if targetLayers == 2:
+    dc.require_l3(train_src + val_src)
 if ckpt is not None and "norm" in ckpt:
     norm = ckpt["norm"]
+elif init is not None and "norm" in init:
+    norm = init["norm"]
 elif args.norm == "phase1" or not train_src:
     norm = dict(dc.PHASE1_NORM)
 else:
@@ -152,7 +225,7 @@ print("normalization: mean =", np.round(norm["mean"], 4), " sd =", np.round(norm
 mean_t, inv_sd_t = dc.norm_tensors(norm, device)
 
 config = dict(jetDimX=jetDimX, jetDimY=jetDimY, layNum=layNum, overlapNum=dc.OVERLAP_NUM, parNum=dc.PAR_NUM,
-              geometry=args.geometry)
+              geometry=args.geometry, **model.config())
 
 
 def export_onnx(path):
@@ -203,19 +276,21 @@ print("loss: par = mse_select_clipped, prob = {}_crossentropy (pos_weight={}), l
 # data loaders
 # ------------------------------------------------------------------------------------------------
 def make_loader(sources, shuffle):
-    ds = dc.DeepCoreDataset(sources, layNum, with_target=True, shuffle_buffer=(args.shuffleBuffer if shuffle else 0))
+    ds = dc.DeepCoreDataset(sources, layNum, with_target=True, shuffle_buffer=(args.shuffleBuffer if shuffle else 0),
+                            target_layers=targetLayers)
     nw = min(args.workers, len(sources))
     # "fork" workers on Linux (Python >= 3.14 defaults to "forkserver", which re-runs this script)
     ctx = "fork" if (nw > 0 and sys.platform.startswith("linux")) else None
     return ds, torch.utils.data.DataLoader(ds, batch_size=args.batchSize, num_workers=nw,
                                            pin_memory=(device.type == "cuda"), persistent_workers=False,
-                                           multiprocessing_context=ctx)
+                                           multiprocessing_context=ctx, worker_init_fn=dc.worker_init,
+                                           timeout=(args.loaderTimeout if nw > 0 else 0))
 
 
 if args.checkSample:
     print("checksample")
     for s in train_src + val_src:
-        for c in dc.read_chunks(s, dc.BRANCHES_IN + dc.BRANCHES_TGT, 256, layNum):
+        for c in dc.read_chunks(s, dc.BRANCHES_IN + dc.target_branches(targetLayers), 256, layNum):
             for b, v in c.items():
                 if not np.all(np.isfinite(v)):
                     print("file", s["file"], s["tree"], b, ": NaN/inf found")
@@ -229,9 +304,15 @@ def run_epoch(loader, train, max_steps):
     model.train(train)
     tot = np.zeros(3)
     nb = 0
-    t_ep = time.time()
+    t0 = tlast = time.time()
+    tag = "train" if train else "val"
+    if args.printEvery:
+        print("  [%s] waiting for the first batch (filling the shuffle buffer: %d events per worker) ..."
+              % (tag, args.shuffleBuffer if train else 0), flush=True)
     with torch.set_grad_enabled(train):
         for i, batch in enumerate(loader):
+            if i == 0 and args.printEvery:
+                print("  [%s] first batch after %.0f s" % (tag, time.time() - t0), flush=True)
             if max_steps and i >= max_steps:
                 break
             clus, eta, pt, tpar, tprob, wei = dc.to_device(batch, device)
@@ -242,42 +323,59 @@ def run_epoch(loader, train, max_steps):
             lc = dc.loss_prob(logit, tprob, wei, soft=soft, pos_weight=args.posWeight)
             loss = lp + lc  # loss_weights = [1, 1]
             if train:
-                if not torch.isfinite(loss):          # skip a broken batch instead of corrupting the weights
-                    print("  WARNING: non-finite loss in batch", i, "- skipped", flush=True)
-                    continue
                 optimizer.zero_grad(set_to_none=True)
                 scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)            # so the clipping sees the true gradient size
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
                 scaler.step(optimizer)
                 scaler.update()
             tot += [loss.item(), lp.item(), lc.item()]
             nb += 1
-            if nb % 50 == 0:
-                print("  %s batch %d  loss %.4f  (%.1f s/batch)" % ("train" if train else "val", nb, loss.item(),(time.time() - t_ep) / nb), flush=True)
+            if args.printEvery and nb % args.printEvery == 0:
+                now = time.time()
+                mem = ("  GPU mem %.1f GB" % (torch.cuda.max_memory_allocated() / 1e9)) if device.type == "cuda" else ""
+                print("  [%s] batch %d  loss %.5f (par %.5f, prob %.5f)  %.0f events/s  elapsed %.0f s%s" % (
+                    tag, nb, tot[0] / nb, tot[1] / nb, tot[2] / nb, args.printEvery * args.batchSize / (now - tlast),
+                    now - t0, mem), flush=True)
+                tlast = now
     return tot / max(nb, 1), nb
 
 
+EXTRA_THR = sorted({0.5, 0.7, 0.95, args.probThr})
+
+
+LAYER_TAGS = ["", "_L3"][:targetLayers]   # suffix of the rates of each target layer
+
+
 def extra_validation():
-    data = dc.load_arrays(val_src or train_src, layNum, True, args.extraValEvents)
+    """efficiency / fake rate on the first --extraValEvents validation events, {threshold: rates}; with two target
+    layers each layer is evaluated on its own slots, the layer-3 rates carry the suffix _L3."""
     model.eval()
-    pars, probs = [], []
+    ov = dc.OVERLAP_NUM
+    tot, seen = {(t, l): {} for t in EXTRA_THR for l in range(targetLayers)}, 0
     with torch.no_grad():
-        for i in range(0, len(data["jet_pt"]), args.batchSize):
-            sl = slice(i, i + args.batchSize)
-            clus = torch.from_numpy(data["cluster_measured"][sl]).permute(0, 3, 1, 2).to(device)
-            par, logit = model(clus, torch.from_numpy(data["jet_eta"][sl]).to(device),
-                               torch.from_numpy(data["jet_pt"][sl]).to(device))
-            pars.append(par.cpu().numpy())
-            probs.append(torch.sigmoid(logit[..., 0]).cpu().numpy())
-    return dc.eff_fake(np.concatenate(pars), np.concatenate(probs), data["trackPar"], data["trackProb"], args.probThr)
+        for batch in (train_loader if val_loader is None else val_loader):
+            clus, eta, pt, tpar, tprob, _ = dc.to_device(batch, device)
+            par, logit = model(clus, eta, pt)
+            par, prob = par.float().cpu().numpy(), torch.sigmoid(logit[..., 0].float()).cpu().numpy()
+            tpar, tprob = tpar.cpu().numpy(), tprob[..., 0].cpu().numpy()
+            for t in EXTRA_THR:
+                for l in range(targetLayers):
+                    sl = slice(l * ov, (l + 1) * ov)
+                    for k, v in dc.eff_fake_counts(par[..., sl, :], prob[..., sl], tpar[..., sl, :], tprob[..., sl], t).items():
+                        tot[(t, l)][k] = tot[(t, l)].get(k, 0) + v
+            seen += len(par)
+            if seen >= args.extraValEvents:
+                break
+    res = {t: {} for t in EXTRA_THR}
+    for (t, l), n in tot.items():
+        res[t].update({k + LAYER_TAGS[l]: v for k, v in dc.eff_fake_rates(n).items()})
+    return res
 
 
 # ------------------------------------------------------------------------------------------------
 # training
 # ------------------------------------------------------------------------------------------------
 history = {k: [] for k in ["epoch", "loss", "val_loss", "par_loss", "val_par_loss", "prob_loss", "val_prob_loss"]}
-extra = {k: [] for k in ["eff_4", "fake_4", "eff_8", "fake_8"]}
+extra = {k + tag: [] for tag in LAYER_TAGS for k in ["eff_4", "fake_4", "eff_8", "fake_8", "empty"]}
 print("training: start, epochs {} -> {}".format(start_epoch, start_epoch + epochs))
 for ep in range(start_epoch, start_epoch + epochs):
     t0 = time.time()
@@ -294,8 +392,9 @@ for ep in range(start_epoch, start_epoch + epochs):
     if args.extraValidation:
         r = extra_validation()
         for k in extra:
-            extra[k].append(r[k])
-        print("   extra validation:", {k: round(v, 4) for k, v in r.items()})
+            extra[k].append(r[args.probThr][k])
+        for t in EXTRA_THR:
+            print("   prob > %.2f: " % t, {k: round(v, 4) for k, v in r[t].items()}, flush=True)
     torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), epoch=ep + 1, norm=norm,
                     config=config, val_loss=float(va[0])),
                "DeepCore_ckpt_ep{:03d}.pt".format(ep + 1))
@@ -330,14 +429,17 @@ with PdfPages("loss_file_ep{}_ev{}.pdf".format(start_epoch + epochs, n_train)) a
         pdf_loss.savefig(bbox_inches="tight")
         plt.close()
     if args.extraValidation:
-        for keys, title in [(("eff_4", "eff_8"), "Efficiency of track finding"), (("fake_4", "fake_8"), "Fake Rate")]:
+        for keys, title in [(("eff_4", "eff_8"), "Efficiency of track finding"), (("fake_4", "fake_8", "empty"), "Fake Rate")]:
+          for tag in LAYER_TAGS:
             plt.figure()
             for k in keys:
-                plt.plot(history["epoch"], extra[k], marker="o")
-            plt.title(title)
+                plt.plot(history["epoch"], extra[k + tag], marker="o")
+            plt.title(title + (" (layer 3)" if tag else (" (layer 2)" if targetLayers == 2 else "")))
             plt.xlabel("Epoch")
             plt.grid(True)
-            plt.legend(["thr=4", "thr=8"])
+            plt.ylim(0, 1.02)
+            plt.ylabel("prob > %.2f" % args.probThr)
+            plt.legend(["chi2 < 4", "chi2 < 8", "far from any true track"][:len(keys)])
             pdf_loss.savefig(bbox_inches="tight")
             plt.close()
 print("loss plots written")

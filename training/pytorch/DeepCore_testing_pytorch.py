@@ -50,6 +50,7 @@ parser.add_argument("--drawOnly", dest="drawOnly", action="store_true", help="dr
 parser.add_argument("--averageValueTest", dest="averageValueTest", action="store_true", help="average ADC / occupancy and fraction of 1 in the target")
 parser.add_argument("--testSampleBuild", dest="testSampleBuild", action="store_true", help="save a small test sample (.npz)")
 parser.add_argument("--rgb", dest="rgb", action="store_true", help="RGB colour scheme plots")
+parser.add_argument("--targetLayer", type=int, default=2, choices=[2, 3], help="which target layer to evaluate: 2 (default) or 3 (two-layer DeepCore: the layer-3 outputs against trackPar_L3 / trackProb_L3; the 'layer 2 empty' threshold offsets then test image layer 3, the target layer, and 'layers 1, 3, 4 empty' tests layers 1, 2, 4)")
 args = parser.parse_args()
 
 ON_DATA, DRAW_ONLY, RGB = args.onData, args.drawOnly, args.rgb
@@ -82,7 +83,9 @@ nRead = nTot if args.maxEvents < 0 else min(nTot, args.maxEvents)
 print("window {} x {} pixels, {} layers; reading {} of {} windows (~{:.1f} GB)".format(
     jetDimX, jetDimY, layNum, nRead, nTot, nRead * jetDimX * jetDimY * (layNum + overlapNum * 7) * 4 / 1e9))
 
-data = dc.load_arrays(sources, layNum, with_target=not ON_DATA, max_events=args.maxEvents)
+data = dc.load_arrays(sources, layNum, with_target=not ON_DATA, max_events=args.maxEvents, target_layer=args.targetLayer)
+TL = args.targetLayer - 1                       # image layer of the targets (1 = layer 2, 2 = layer 3)
+OTHER = [l for l in range(4) if l != TL]
 input_ = data["cluster_measured"]                 # [N, X, Y, L]
 input_jeta, input_jpt = data["jet_eta"], data["jet_pt"]
 if not ON_DATA:
@@ -121,7 +124,7 @@ if args.averageValueTest:
 #--------------------------------------------------------------------------------------------------------#
 #----------------------------------------------- PREDICTION ---------------------------------------------#
 #--------------------------------------------------------------------------------------------------------#
-pred_file = "DeepCore_prediction_ev{}.npz".format(jetNum)
+pred_file = "DeepCore_prediction_ev{}{}.npz".format(jetNum, "_L3" if args.targetLayer == 3 else "")
 if args.Predict:
     if not args.Weights:
         sys.exit("ERROR: --predict needs --weights CHECKPOINT.pt")
@@ -130,9 +133,13 @@ if args.Predict:
     cfg = ckpt.get("config", {})
     if cfg and (cfg.get("jetDimX"), cfg.get("jetDimY")) != (jetDimX, jetDimY):
         print("WARNING: model trained on {}x{} windows, input is {}x{}".format(cfg.get("jetDimX"), cfg.get("jetDimY"), jetDimX, jetDimY))
-    model = dc.DeepCoreNet(lay_num=cfg.get("layNum", layNum)).to(device)
+    model = dc.model_from_config(dict(cfg, layNum=cfg.get("layNum", layNum))).to(device)
+    print("architecture:", model.config())
     model.load_state_dict(ckpt["model"])
     model.eval()
+    if args.targetLayer == 3 and model.target_layers < 2:
+        sys.exit("ERROR: --targetLayer 3 needs a two-layer model (--targetLayers 2 in the training)")
+    slots = slice((args.targetLayer - 2) * overlapNum, (args.targetLayer - 1) * overlapNum)   # this layer's outputs
     print("prediction: start (device {}, weights {})".format(device, args.Weights))
     validation_par = np.zeros(target_.shape if not ON_DATA else (len(input_), jetDimX, jetDimY, overlapNum, parNum + 1), np.float32)
     validation_prob = np.zeros(validation_par.shape[:-1], np.float32)
@@ -141,8 +148,8 @@ if args.Predict:
             sl = slice(i, i + args.batchSize)
             clus = torch.from_numpy(input_[sl]).permute(0, 3, 1, 2).to(device)
             par, logit = model(clus, torch.from_numpy(input_jeta[sl]).to(device), torch.from_numpy(input_jpt[sl]).to(device))
-            validation_par[sl] = par.cpu().numpy()
-            validation_prob[sl] = torch.sigmoid(logit[..., 0]).cpu().numpy()
+            validation_par[sl] = par[..., slots, :].cpu().numpy()
+            validation_prob[sl] = torch.sigmoid(logit[..., slots, 0]).cpu().numpy()
     np.savez(pred_file, validation_par=validation_par, validation_prob=validation_prob)
     print("prediction: completed ->", pred_file)
 
@@ -297,8 +304,8 @@ if args.Output:
         if DRAW_ONLY:
             sel = (target_prob == 1)
         else:  # DeepCore 2.2 selection, only "associated" TCPs
-            l2off = ~(input_[..., 1] > 0.0001)
-            l134off = ~np.any(input_[..., [0, 2, 3]] > 0.0001, axis=3) if layNum >= 4 else np.zeros_like(l2off)
+            l2off = ~(input_[..., TL] > 0.0001)
+            l134off = ~np.any(input_[..., OTHER] > 0.0001, axis=3) if layNum >= 4 else np.zeros_like(l2off)
             thr = (prob_thr + np.asarray(dth)[None, None, None, :] + 0.3 * l2off[..., None]
                    + np.asarray(dth1)[None, None, None, :] * l134off[..., None])
             sel = (validation_prob > thr) & (target_prob == 1)
