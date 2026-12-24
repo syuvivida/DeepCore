@@ -20,12 +20,16 @@ process.GlobalTag = GlobalTag(process.GlobalTag,'auto:phase2_realistic_T35','')
 
 process.maxEvents = cms.untracked.PSet( input = cms.untracked.int32(-1) ) #-1 = tutti (numero edi eventi)
 
+import glob
+
+files = sorted(glob.glob('/eos/cms/store/group/phys_tracking/syu/DeepCore/phase2_DeepCoreNtuplizerInput/prepareinput_eikoprod/Ntuplizer_step1_*.root'))
+if not files:
+    raise RuntimeError('No input files found')
+
 process.source = cms.Source("PoolSource",
-    # replace 'myfile.root',' with the source file you want to use
-    fileNames = cms.untracked.vstring(
-        'file:/eos/cms/store/group/phys_tracking/syu/DeepCore/DeepCoreNtuplizerInput/phase2/RelValQCD_Pt_1800_2400_14/Ntuplizer_step1_0_v2.root'
-    ),
+    fileNames = cms.untracked.vstring(['file:' + f for f in files])
 )
+
 
 process.options = cms.untracked.PSet(
    allowUnscheduled = cms.untracked.bool(True),
@@ -39,8 +43,7 @@ process.DeepCoreNtuplizerTest = cms.EDProducer('DeepCoreNtuplizerPhase2' ,
  pMin=cms.double(0),
  deltaR = cms.double(0.1),
  barrelTrain =cms.bool(True),
- endcapTrain =cms.bool(False),
-  
+ endcapTrain =cms.bool(False),  
  vertices = cms.InputTag("offlinePrimaryVertices"),
  pixelClusters=cms.InputTag("siPixelClustersPreSplitting"),
  cores = cms.InputTag("ak4CaloJets"),
@@ -56,7 +59,12 @@ process.DeepCoreNtuplizerTest = cms.EDProducer('DeepCoreNtuplizerPhase2' ,
  tanLorentzAngle = cms.double(-0.21),
  tanLorentzAngleBarrelLayer1 = cms.double(0.0),
  chargeNorm = cms.double(14000),
- windowSelection = cms.string("greedy"),   # greedy any-cluster windows, as the seed generator
+ windowSelection = cms.string("greedy"),
+ layer3Targets = cms.bool(False),
+ greedyCoverX = cms.double(0.09), #cm
+ greedyCoverY = cms.double(0.135), #cm
+ greedyRadius = cms.double(6.1),
+ greedyMaxWindows = cms.uint32(30)
 )
 
 process.SimpleMemoryCheck = cms.Service("SimpleMemoryCheck",
